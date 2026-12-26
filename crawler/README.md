@@ -39,6 +39,44 @@ calendars, need `--max-depth` or `--max-urls`.
 `--delay` is the main limit on speed for one site: 0.1 means at most 10
 requests per second.
 
+## Letting AI choose what is copied
+
+Describe what you want, and Claude decides per URL, before it is downloaded:
+
+```sh
+.venv/bin/pip install -e '.[ai]'
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+
+.venv/bin/webcrawler crawl https://example.com/ \
+    --goal "Product manuals and API docs, including PDFs. No marketing, news or logos."
+.venv/bin/webcrawler decisions https://example.com/ --action skip   # what was left out, and why
+```
+
+Each URL gets one of three actions: `store` (save it), `follow` (only read its
+links, for example an index page) or `skip` (do not download it).
+
+* **What is sent:** the goal, and for each URL in scope its address, link text
+  and the title of the page it was found on. Page contents are not sent. Do not
+  use this if the site's URLs contain secrets.
+* **Cost:** up to 50 URLs share a request. `--max-ai-requests` (200) limits each
+  run; run the command again to continue. Token counts are printed at the end.
+  The default model is `claude-opus-5-6`; `--ai-model claude-haiku-5-5` is much
+  cheaper per token, so compare the two with `decisions` on a small crawl. Claude
+  Opus 5.6 requires 30-day data retention on your Claude account.
+* **Reuse:** decisions are stored, so continuing or refreshing a crawl does not
+  pay for them again. Changing the goal or model decides afresh.
+* **Mistakes:** the AI judges by the link, not the content. A URL it gives no
+  answer for is stored. If the API is unavailable the crawl stops and can be
+  continued. Scope, robots.txt and size limits always apply on top. Content
+  stored by earlier crawls is never deleted.
+
+## Using MongoDB Atlas or another server
+
+```sh
+export MONGODB_URI='mongodb+srv://user:password@cluster.example.mongodb.net'
+.venv/bin/webcrawler --db mysite crawl https://example.com/
+```
+
 ## Querying
 
 ```js

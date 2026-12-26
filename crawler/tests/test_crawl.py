@@ -73,14 +73,17 @@ async def db():
     await client.close()
 
 
-async def crawl(site, db, path="/", *, fresh=False, prepare=None, fetcher=None, **options):
+async def crawl(
+    site, db, path="/", *, fresh=False, prepare=None, fetcher=None, selector=None, **options
+):
     storage = Storage(MONGO, db.name)
     try:
         await storage.open()
         seed = site.url + path
         settings = {"delay": 0, "retries": 1, **(fetcher or {})}
         async with Fetcher(seed=seed, user_agent="testbot", **settings) as client:
-            crawler = Crawler(seed, storage, client, Options(**options))
+            crawler = Crawler(seed, storage, client, Options(**options), selector)
+            crawler.decision_wait = 0.02
             if prepare:
                 prepare(crawler, storage)
             return await crawler.run(fresh=fresh), crawler.stats

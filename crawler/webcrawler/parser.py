@@ -13,6 +13,7 @@ from selectolax.lexbor import LexborHTMLParser
 from .urls import normalize
 
 PAGE, ASSET = "page", "asset"
+MAX_TEXT = 120
 
 _CSS_URL = re.compile(
     r"""url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)|@import\s+(?:"([^"]*)"|'([^']*)')""",
@@ -49,10 +50,18 @@ class Parsed:
     # URL -> PAGE or ASSET, in document order. PAGE wins if a URL is both.
     links: dict[str, str] = field(default_factory=dict)
 
-    def add(self, href: str | None, base: str, kind: str) -> None:
+    # URL -> link text or image description, where there is one.
+    texts: dict[str, str] = field(default_factory=dict)
+
+    def add(self, href: str | None, base: str, kind: str, text: str | None = None) -> None:
         url = normalize(href, base) if href else None
-        if url and self.links.get(url) != PAGE:
+        if not url:
+            return
+        if self.links.get(url) != PAGE:
             self.links[url] = kind
+        text = " ".join((text or "").split())[:MAX_TEXT]
+        if text:
+            self.texts.setdefault(url, text)
 
 
 def parse(body: bytes, url: str, content_type: str, charset: str | None) -> Parsed:
@@ -114,7 +123,16 @@ def _parse_html(text: str, url: str) -> Parsed:
     for attrs, kind in ((_PAGE_ATTRS, PAGE), (_ASSET_ATTRS, ASSET)):
         for tag, attr in attrs:
             for node in tree.css(tag):
-                result.add(node.attributes.get(attr), base, kind)
+                text = node.text() if tag == "a" else None
+                if tag == "a" and not text.strip():
+                    image = node.css_first("img[alt]")
+                    text = image.attributes.get("alt") if image else None
+                result.add(
+                    node.attributes.get(attr),
+                    base,
+                    kind,
+                    text or node.attributes.get("alt") or node.attributes.get("title"),
+                )
 
     for node in tree.css("link[href]"):
         rels = set((node.attributes.get("rel") or "").lower().split())

@@ -14,6 +14,7 @@ from pymongo.errors import PyMongoError
 from . import __doc__ as description
 from .crawler import Crawler, Options
 from .fetcher import Fetcher
+from .selector_types import SelectionFailed
 from .storage import Storage
 from .urls import normalize, path_key
 
@@ -46,6 +47,12 @@ def _seconds(text: str) -> float:
     if not 0 <= value < float("inf"):
         raise argparse.ArgumentTypeError("must be a non-negative number")
     return value
+
+
+def _goal(text: str) -> str:
+    if not text.strip():
+        raise argparse.ArgumentTypeError("must not be empty")
+    return text.strip()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -94,6 +101,24 @@ def build_parser() -> argparse.ArgumentParser:
     crawl.add_argument("--fresh", action="store_true", help="do not continue an earlier crawl")
     crawl.add_argument("-q", "--quiet", action="store_true", help="only log problems")
 
+    ai = crawl.add_argument_group("AI selection (needs the 'ai' extra and Claude API access)")
+    ai.add_argument(
+        "--goal",
+        type=_goal,
+        help="what you want, in plain words; Claude then decides which URLs are copied",
+    )
+    ai.add_argument("--ai-model", default="claude-opus-5-6", help="Claude model ID")
+    ai.add_argument(
+        "--max-ai-requests",
+        type=_positive,
+        default=200,
+        help="stop this run after so many requests, each covering up to 50 URLs",
+    )
+
+    decisions = commands.add_parser("decisions", help="review what the AI chose under a URL")
+    decisions.add_argument("url", type=_url)
+    decisions.add_argument("--action", choices=("store", "follow", "skip"), help="only these")
+
     ls = commands.add_parser("ls", help="list stored URLs under a URL")
     ls.add_argument("url", type=_url)
 
@@ -111,6 +136,13 @@ async def _crawl(args: argparse.Namespace, storage: Storage) -> int:
         external_assets=args.external_assets,
         concurrency=args.concurrency,
     )
+    selector = None
+    if args.goal:
+        try:
+            from .selector import Selector
+        except ImportError as exc:
+            raise SelectionFailed("--goal needs: pip install 'webcrawler[ai]'") from exc
+        selector = Selector(args.goal, model=args.ai_model, max_requests=args.max_ai_requests)
     async with Fetcher(
         seed=args.url,
         user_agent=args.user_agent,
@@ -121,14 +153,18 @@ async def _crawl(args: argparse.Namespace, storage: Storage) -> int:
         obey_robots=not args.ignore_robots,
         allow_private=args.allow_private,
     ) as fetcher:
-        crawler = Crawler(args.url, storage, fetcher, options)
+        crawler = Crawler(args.url, storage, fetcher, options, selector)
         loop = asyncio.get_running_loop()
         for signum in (signal.SIGINT, signal.SIGTERM):
             try:
                 loop.add_signal_handler(signum, crawler.stop)
             except NotImplementedError:
                 pass  # Windows
-        complete = await crawler.run(fresh=args.fresh)
+        try:
+            complete = await crawler.run(fresh=args.fresh)
+        finally:
+            if selector:
+                await selector.close()
     summary = ", ".join(f"{name}={count}" for name, count in sorted(crawler.stats.items()))
     state = "complete" if complete else "stopped early, run the same command to continue"
     print(f"{state}: {summary}", file=sys.stderr)
@@ -147,6 +183,13 @@ async def _ls(args: argparse.Namespace, storage: Storage) -> int:
             doc.get("error") or "",
             sep="\t",
         )
+    return 0
+
+
+async def _decisions(args: argparse.Namespace, storage: Storage) -> int:
+    async for doc in storage.list_decisions(path_key(args.url)):
+        if args.action in (None, doc["action"]):
+            print(doc["action"], doc["url"], doc["reason"], doc["goal"], sep="\t")
     return 0
 
 
@@ -171,7 +214,8 @@ async def _run(args: argparse.Namespace) -> int:
     storage = Storage(args.mongo_uri, args.db)
     try:
         await storage.open()
-        return await {"crawl": _crawl, "ls": _ls, "get": _get}[args.command](args, storage)
+        commands = {"crawl": _crawl, "decisions": _decisions, "ls": _ls, "get": _get}
+        return await commands[args.command](args, storage)
     finally:
         await storage.close()
 
@@ -187,5 +231,13 @@ def main(argv: list[str] | None = None) -> int:
     except PyMongoError as exc:
         print(f"MongoDB error: {exc}", file=sys.stderr)
         return 2
+    except SelectionFailed as exc:
+        print(f"AI selection stopped: {exc}", file=sys.stderr)
+        return 3
+    except BrokenPipeError:
+        # The reader, such as `head`, has seen enough. Keep Python from
+        # complaining when it flushes standard output at exit.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
     except KeyboardInterrupt:
         return 130

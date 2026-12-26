@@ -25,7 +25,8 @@ seed URL ─► queue (by depth) ─► N workers ─► fetch ─► parse ─�
 | `fetcher.py` | HTTP: robots.txt, per-host rate limit, retries, streaming    |
 | `storage.py` | All MongoDB access: batching, blobs, resume state            |
 | `crawler.py` | Worker pool and orchestration                                |
-| `cli.py`     | `crawl`, `ls` and `get` commands                             |
+| `selector.py` | Asks Claude which URLs to store, follow or skip (optional)  |
+| `cli.py`     | `crawl`, `decisions`, `ls` and `get` commands                |
 
 ## Data model
 
@@ -70,6 +71,33 @@ Resuming is a range scan; rows are deleted when the crawl completes.
   the seed's directory. Assets on other hosts (CDNs) are opt-in, and requests
   to private addresses are refused unless it is the seed's own host.
 
+## AI selection (`--goal`)
+
+```
+discovered URL ─► stored decision? ─► batch of ≤50 ─► Claude ─► store / follow / skip
+                        └── yes: no request ──────────────────────►┘
+```
+
+* **Before the download**, from the URL, link text and referring page. This
+  saves bandwidth and storage, and costs far fewer tokens than sending content.
+* **Three actions**, not two: without `follow`, a crawl for PDFs would either
+  store every index page or never reach the PDFs.
+* **`decisions`** collection, `_id` = `<path key>|<goal, model and prompt hash>`.
+  It makes resumed and repeated crawls free of AI cost, and is the audit log.
+* **Errors lean towards keeping data.** Missing answers are asked again in
+  smaller groups, then stored. API failures stop the crawl in a resumable state.
+* **The model only classifies.** Scope, robots.txt and address checks are done
+  in code, so text on a hostile page can at most affect what is kept.
+* Redirect targets inherit the decision; sitemaps are always followed; the seed
+  is at least followed.
+
+## Possible next steps
+
+1. Measure decision quality: label a sample of real URLs, then compare models.
+2. A second check after download, on content, for sites with opaque URLs.
+3. Extract text from HTML and PDFs, for full-text or vector search in MongoDB.
+4. Scheduled refreshes, and deleting blobs that nothing refers to.
+
 ## Not included
 
 * JavaScript rendering: links that exist only after scripts run are not found.
@@ -78,4 +106,5 @@ Resuming is a range scan; rows are deleted when the crawl completes.
 ## Testing
 
 Unit tests for URLs and parsing; end-to-end tests against a local HTTP server
-and a real MongoDB (skipped if none is reachable).
+and a real MongoDB (skipped if none is reachable). AI tests use the real SDK against
+a fake API server.

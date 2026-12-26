@@ -16,7 +16,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8", "pytest-asyncio>=0.24"]
+ai = ["anthropic>=2.25", "pydantic>=2"]
+test = ["webcrawler[ai]", "pytest>=8", "pytest-asyncio>=0.24"]
 
 [project.scripts]
 webcrawler = "webcrawler.cli:main"

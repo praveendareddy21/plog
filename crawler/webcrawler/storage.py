@@ -15,6 +15,7 @@ from gridfs.asynchronous import AsyncGridFSBucket
 from pymongo import AsyncMongoClient, UpdateOne
 from pymongo.errors import CollectionInvalid, DuplicateKeyError
 
+from .selector_types import Decision
 from .urls import prefix_range
 
 log = logging.getLogger(__name__)
@@ -36,6 +37,12 @@ class Item:
     url: str
     depth: int
     redirects: int = 0
+    # What to do with it: selector.STORE or FOLLOW. None if the AI must decide,
+    # in which case the fields below describe the link to it.
+    action: str | None = "store"
+    kind: str = "page"
+    text: str = ""
+    found_on: str = ""
 
 
 class Storage:
@@ -58,7 +65,7 @@ class Storage:
         """Connect, and create the collections with zstd compression if missing."""
         await self._client.admin.command("ping")
         existing = set(await self._db.list_collection_names())
-        for name in ("resources", "blobs", "files.chunks"):
+        for name in ("resources", "blobs", "files.chunks", "decisions"):
             if name not in existing:
                 try:
                     await self._db.create_collection(name, storageEngine=_ZSTD)
@@ -91,10 +98,10 @@ class Storage:
             self._crawl_id = crawl["_id"]
             offset = len(self._frontier_id(""))
             async for row in self._db.frontier.find({"_id": self._frontier_range()}):
-                key = row["_id"][offset:]
+                key = row.pop("_id")[offset:]
                 seen.add(key)
-                if not row.get("done"):
-                    pending.append(Item(key, row["url"], row["depth"], row["redirects"]))
+                if not row.pop("done", False):
+                    pending.append(Item(key, **row))
             log.info("resuming crawl: %d done, %d pending", len(seen) - len(pending), len(pending))
         else:
             self._crawl_id = ObjectId()
@@ -156,6 +163,12 @@ class Storage:
             UpdateOne({"_id": self._frontier_id(item.key)}, {"$set": {"done": True}})
         )
 
+    def add_skipped(self, item: Item) -> None:
+        """Mark a URL as dealt with without storing anything about it."""
+        self._done.append(
+            UpdateOne({"_id": self._frontier_id(item.key)}, {"$set": {"done": True}})
+        )
+
     async def flush_if_full(self) -> None:
         if len(self._resources) + len(self._found) >= self._batch_size:
             await self.flush()
@@ -191,6 +204,41 @@ class Storage:
         while True:
             await asyncio.sleep(self._flush_seconds)
             await self.flush()
+
+    # -- AI decisions -------------------------------------------------------
+
+    async def get_decisions(self, selector_id: str, keys: list[str]) -> dict[str, Decision]:
+        ids = {f"{key}|{selector_id}": key for key in keys}
+        cursor = self._db.decisions.find({"_id": {"$in": list(ids)}})
+        return {ids[doc["_id"]]: Decision(doc["action"], doc["reason"]) async for doc in cursor}
+
+    async def put_decisions(
+        self, selector_id: str, model: str, goal: str, decisions: dict[str, tuple[str, Decision]]
+    ) -> None:
+        """Remember decisions, given as key -> (url, decision), for later crawls."""
+        operations = [
+            UpdateOne(
+                {"_id": f"{key}|{selector_id}"},
+                {
+                    "$set": {
+                        "url": url,
+                        "action": decision.action,
+                        "reason": decision.reason,
+                        "goal": goal,
+                        "model": model,
+                        "decided_at": now(),
+                    }
+                },
+                upsert=True,
+            )
+            for key, (url, decision) in decisions.items()
+        ]
+        if operations:
+            await self._db.decisions.bulk_write(operations, ordered=False)
+
+    async def list_decisions(self, prefix: str) -> AsyncIterator[dict[str, Any]]:
+        async for doc in self._db.decisions.find({"_id": prefix_range(prefix)}).sort("_id", 1):
+            yield doc
 
     # -- blobs --------------------------------------------------------------
 
